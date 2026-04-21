@@ -19,16 +19,12 @@ use codex_core::plugins::PluginsManager;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::originator;
-use codex_protocol::account::PlanType;
 
 const DIRECTORY_CONNECTORS_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn apps_enabled(config: &Config) -> bool {
-    let auth_manager = AuthManager::shared(
-        config.codex_home.to_path_buf(),
-        /*enable_codex_api_key_env*/ false,
-        config.cli_auth_credentials_store_mode,
-    );
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false);
     let auth = auth_manager.auth().await;
     config
         .features
@@ -97,7 +93,7 @@ pub async fn list_all_connectors_with_options(
         .ok_or_else(|| anyhow::anyhow!("ChatGPT account ID not available"))?;
     let connectors = codex_connectors::list_all_connectors_with_options(
         cache_key,
-        is_workspace_account(&auth),
+        auth.is_workspace_account(),
         force_refetch,
         |path| async move {
             chatgpt_get_request_with_timeout::<DirectoryListResponse>(
@@ -130,16 +126,8 @@ fn all_connectors_cache_key(config: &Config, auth: &CodexAuth) -> Option<AllConn
         config.chatgpt_base_url.clone(),
         auth.get_account_id(),
         auth.get_chatgpt_user_id(),
-        is_workspace_account(auth),
+        auth.is_workspace_account(),
     ))
-}
-
-fn is_workspace_account(auth: &CodexAuth) -> bool {
-    auth.account_plan_type().is_some_and(|plan_type| {
-        plan_type.is_team_like()
-            || plan_type.is_business_like()
-            || matches!(plan_type, PlanType::Enterprise | PlanType::Edu)
-    })
 }
 
 async fn plugin_apps_for_config(config: &Config) -> Vec<codex_core::plugins::AppConnectorId> {

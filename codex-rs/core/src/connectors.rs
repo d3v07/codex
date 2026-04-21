@@ -336,7 +336,7 @@ fn accessible_connectors_cache_key(
         chatgpt_base_url: config.chatgpt_base_url.clone(),
         account_id: auth.and_then(CodexAuth::get_account_id),
         chatgpt_user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
-        is_workspace_account: auth.is_some_and(is_workspace_account),
+        is_workspace_account: auth.is_some_and(CodexAuth::is_workspace_account),
     }
 }
 
@@ -423,7 +423,7 @@ async fn list_directory_connectors_for_tool_suggest_with_auth(
     let Ok(authorization_header_value) = auth.authorization_header_value() else {
         return Ok(Vec::new());
     };
-    let is_workspace_account = is_workspace_account(auth);
+    let is_workspace_account = auth.is_workspace_account();
     let chatgpt_user_id = auth.get_chatgpt_user_id();
     let is_fedramp_account = auth.is_fedramp_account();
     let cache_key = AllConnectorsCacheKey::new(
@@ -453,18 +453,6 @@ async fn list_directory_connectors_for_tool_suggest_with_auth(
         },
     )
     .await
-}
-
-fn is_workspace_account(auth: &CodexAuth) -> bool {
-    auth.account_plan_type().is_some_and(|plan_type| {
-        plan_type.is_team_like()
-            || plan_type.is_business_like()
-            || matches!(
-                plan_type,
-                codex_protocol::account::PlanType::Enterprise
-                    | codex_protocol::account::PlanType::Edu
-            )
-    })
 }
 
 async fn chatgpt_get_request_with_authorization_header<T: DeserializeOwned>(

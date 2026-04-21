@@ -408,6 +408,17 @@ impl CodexAuth {
         })
     }
 
+    pub fn is_workspace_account(&self) -> bool {
+        self.account_plan_type().is_some_and(|plan_type| {
+            plan_type.is_team_like()
+                || plan_type.is_business_like()
+                || matches!(
+                    plan_type,
+                    AccountPlanType::Enterprise | AccountPlanType::Edu
+                )
+        })
+    }
+
     /// Returns `None` if token-backed ChatGPT auth is unavailable.
     fn get_current_auth_json(&self) -> Option<AuthDotJson> {
         let state = match self {
