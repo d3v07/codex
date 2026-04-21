@@ -14,7 +14,6 @@ pub use codex_app_server_protocol::AppMetadata;
 use codex_connectors::AllConnectorsCacheKey;
 use codex_connectors::DirectoryListResponse;
 use codex_exec_server::Environment;
-use codex_login::token_data::TokenData;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_tools::DiscoverableTool;
 use rmcp::model::ToolAnnotations;
@@ -146,7 +145,7 @@ pub async fn list_cached_accessible_connectors_from_mcp_tools(
     let auth = auth_manager.auth().await;
     if !config
         .features
-        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth))
+        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
     {
         return Some(Vec::new());
     }
@@ -196,7 +195,7 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_options_and_status(
     let auth = auth_manager.auth().await;
     if !config
         .features
-        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth))
+        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
     {
         return Ok(AccessibleConnectorsStatus {
             connectors: Vec::new(),
@@ -221,9 +220,7 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_options_and_status(
     }
 
     let background_authorization_header_value = if let Some(auth) = auth.as_ref() {
-        auth_manager
-            .chatgpt_authorization_header_for_auth(auth)
-            .await
+        auth.authorization_header_value().ok()
     } else {
         None
     };
@@ -335,21 +332,11 @@ fn accessible_connectors_cache_key(
     config: &Config,
     auth: Option<&CodexAuth>,
 ) -> AccessibleConnectorsCacheKey {
-    let token_data: Option<TokenData> = auth.and_then(|auth| auth.get_token_data().ok());
-    let account_id = token_data
-        .as_ref()
-        .and_then(|token_data| token_data.account_id.clone());
-    let chatgpt_user_id = token_data
-        .as_ref()
-        .and_then(|token_data| token_data.id_token.chatgpt_user_id.clone());
-    let is_workspace_account = token_data
-        .as_ref()
-        .is_some_and(|token_data| token_data.id_token.is_workspace_account());
     AccessibleConnectorsCacheKey {
         chatgpt_base_url: config.chatgpt_base_url.clone(),
-        account_id,
-        chatgpt_user_id,
-        is_workspace_account,
+        account_id: auth.and_then(CodexAuth::get_account_id),
+        chatgpt_user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
+        is_workspace_account: auth.is_some_and(is_workspace_account),
     }
 }
 
@@ -415,43 +402,34 @@ async fn list_directory_connectors_for_tool_suggest_with_auth(
         return Ok(Vec::new());
     }
 
-    let token_data = if let Some(auth) = auth {
-        auth.get_token_data().ok()
+    let loaded_auth;
+    let auth = if let Some(auth) = auth {
+        Some(auth)
     } else {
         let auth_manager =
             AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false);
-        auth_manager
-            .auth()
-            .await
-            .and_then(|auth| auth.get_token_data().ok())
+        loaded_auth = auth_manager.auth().await;
+        loaded_auth.as_ref()
     };
-    let Some(token_data) = token_data else {
+    let Some(auth) = auth.filter(|auth| auth.uses_codex_backend()) else {
         return Ok(Vec::new());
     };
-
-    let account_id = match token_data.account_id.as_deref() {
-        Some(account_id) if !account_id.is_empty() => account_id,
-        _ => return Ok(Vec::new()),
+    let Some(account_id) = auth
+        .get_account_id()
+        .filter(|account_id| !account_id.is_empty())
+    else {
+        return Ok(Vec::new());
     };
-    let access_token = token_data.access_token.clone();
-    let account_id = account_id.to_string();
-    let is_fedramp_account = token_data.id_token.is_fedramp_account();
-    let authorization_header_value = {
-        let auth_manager =
-            AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false);
-        match auth {
-            Some(auth) if auth.is_chatgpt_auth() => auth_manager
-                .chatgpt_authorization_header_for_auth(auth)
-                .await
-                .unwrap_or_else(|| format!("Bearer {access_token}")),
-            _ => format!("Bearer {access_token}"),
-        }
+    let Ok(authorization_header_value) = auth.authorization_header_value() else {
+        return Ok(Vec::new());
     };
-    let is_workspace_account = token_data.id_token.is_workspace_account();
+    let is_workspace_account = is_workspace_account(auth);
+    let chatgpt_user_id = auth.get_chatgpt_user_id();
+    let is_fedramp_account = auth.is_fedramp_account();
     let cache_key = AllConnectorsCacheKey::new(
         config.chatgpt_base_url.clone(),
         Some(account_id.clone()),
-        token_data.id_token.chatgpt_user_id.clone(),
+        chatgpt_user_id,
         is_workspace_account,
     );
 
@@ -475,6 +453,18 @@ async fn list_directory_connectors_for_tool_suggest_with_auth(
         },
     )
     .await
+}
+
+fn is_workspace_account(auth: &CodexAuth) -> bool {
+    auth.account_plan_type().is_some_and(|plan_type| {
+        plan_type.is_team_like()
+            || plan_type.is_business_like()
+            || matches!(
+                plan_type,
+                codex_protocol::account::PlanType::Enterprise
+                    | codex_protocol::account::PlanType::Edu
+            )
+    })
 }
 
 async fn chatgpt_get_request_with_authorization_header<T: DeserializeOwned>(

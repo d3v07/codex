@@ -2,9 +2,6 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::chatgpt_client::chatgpt_get_request_with_timeout;
-use crate::chatgpt_token::get_chatgpt_token_data;
-use crate::chatgpt_token::init_chatgpt_token_from_auth;
-
 use codex_app_server_protocol::AppInfo;
 use codex_connectors::AllConnectorsCacheKey;
 use codex_connectors::DirectoryListResponse;
@@ -22,7 +19,7 @@ use codex_core::plugins::PluginsManager;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::originator;
-use codex_login::token_data::TokenData;
+use codex_protocol::account::PlanType;
 
 const DIRECTORY_CONNECTORS_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -35,7 +32,7 @@ async fn apps_enabled(config: &Config) -> bool {
     let auth = auth_manager.auth().await;
     config
         .features
-        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth))
+        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
 }
 pub async fn list_connectors(config: &Config) -> anyhow::Result<Vec<AppInfo>> {
     if !apps_enabled(config).await {
@@ -64,14 +61,10 @@ pub async fn list_cached_all_connectors(config: &Config) -> Option<Vec<AppInfo>>
         return Some(Vec::new());
     }
 
-    if init_chatgpt_token_from_auth(&config.codex_home, config.cli_auth_credentials_store_mode)
-        .await
-        .is_err()
-    {
-        return None;
-    }
-    let token_data = get_chatgpt_token_data()?;
-    let cache_key = all_connectors_cache_key(config, &token_data);
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false);
+    let auth = auth_manager.auth().await?;
+    let cache_key = all_connectors_cache_key(config, &auth)?;
     let connectors = codex_connectors::cached_all_connectors(&cache_key)?;
     let connectors = merge_plugin_connectors(
         connectors,
@@ -93,15 +86,18 @@ pub async fn list_all_connectors_with_options(
     if !apps_enabled(config).await {
         return Ok(Vec::new());
     }
-    init_chatgpt_token_from_auth(&config.codex_home, config.cli_auth_credentials_store_mode)
-        .await?;
-
-    let token_data =
-        get_chatgpt_token_data().ok_or_else(|| anyhow::anyhow!("ChatGPT token not available"))?;
-    let cache_key = all_connectors_cache_key(config, &token_data);
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false);
+    let auth = auth_manager
+        .auth()
+        .await
+        .filter(codex_login::CodexAuth::uses_codex_backend)
+        .ok_or_else(|| anyhow::anyhow!("ChatGPT auth not available"))?;
+    let cache_key = all_connectors_cache_key(config, &auth)
+        .ok_or_else(|| anyhow::anyhow!("ChatGPT account ID not available"))?;
     let connectors = codex_connectors::list_all_connectors_with_options(
         cache_key,
-        token_data.id_token.is_workspace_account(),
+        is_workspace_account(&auth),
         force_refetch,
         |path| async move {
             chatgpt_get_request_with_timeout::<DirectoryListResponse>(
@@ -126,13 +122,24 @@ pub async fn list_all_connectors_with_options(
     ))
 }
 
-fn all_connectors_cache_key(config: &Config, token_data: &TokenData) -> AllConnectorsCacheKey {
-    AllConnectorsCacheKey::new(
+fn all_connectors_cache_key(config: &Config, auth: &CodexAuth) -> Option<AllConnectorsCacheKey> {
+    if !auth.uses_codex_backend() {
+        return None;
+    }
+    Some(AllConnectorsCacheKey::new(
         config.chatgpt_base_url.clone(),
-        token_data.account_id.clone(),
-        token_data.id_token.chatgpt_user_id.clone(),
-        token_data.id_token.is_workspace_account(),
-    )
+        auth.get_account_id(),
+        auth.get_chatgpt_user_id(),
+        is_workspace_account(auth),
+    ))
+}
+
+fn is_workspace_account(auth: &CodexAuth) -> bool {
+    auth.account_plan_type().is_some_and(|plan_type| {
+        plan_type.is_team_like()
+            || plan_type.is_business_like()
+            || matches!(plan_type, PlanType::Enterprise | PlanType::Edu)
+    })
 }
 
 async fn plugin_apps_for_config(config: &Config) -> Vec<codex_core::plugins::AppConnectorId> {

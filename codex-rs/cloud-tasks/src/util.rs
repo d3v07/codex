@@ -62,12 +62,12 @@ pub fn extract_chatgpt_account_id(token: &str) -> Option<String> {
 
 pub async fn load_auth_manager(chatgpt_base_url: Option<String>) -> Option<Arc<AuthManager>> {
     // TODO: pass in cli overrides once cloud tasks properly support them.
-    let config = Config::load_with_cli_overrides(Vec::new()).await.ok()?;
+    let mut config = Config::load_with_cli_overrides(Vec::new()).await.ok()?;
+    if let Some(chatgpt_base_url) = chatgpt_base_url {
+        config.chatgpt_base_url = chatgpt_base_url;
+    }
     let auth_manager =
         AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false);
-    if let Some(chatgpt_base_url) = chatgpt_base_url {
-        auth_manager.set_chatgpt_backend_base_url(Some(chatgpt_base_url));
-    }
     Some(auth_manager)
 }
 
@@ -91,10 +91,9 @@ pub async fn build_chatgpt_headers() -> HeaderMap {
     );
     if let Some(auth_manager) = load_auth_manager(Some(base_url)).await
         && let Some(auth) = auth_manager.auth().await
+        && auth.uses_codex_backend()
     {
-        if let Some(authorization_header_value) = auth_manager
-            .chatgpt_authorization_header_for_auth(&auth)
-            .await
+        if let Ok(authorization_header_value) = auth.authorization_header_value()
             && let Ok(hv) = HeaderValue::from_str(&authorization_header_value)
         {
             headers.insert(AUTHORIZATION, hv);

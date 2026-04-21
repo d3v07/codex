@@ -1684,6 +1684,7 @@ dependencies = [
  "codex-core",
  "codex-git-utils",
  "codex-login",
+ "codex-protocol",
  "codex-utils-cargo-bin",
  "codex-utils-cli",
  "pretty_assertions",
