@@ -61,6 +61,17 @@ fn sandbox_log(codex_home: &Path) -> String {
         .unwrap_or_else(|err| format!("failed to read {}: {err}", log_path.display()))
 }
 
+fn cmd_tty_round_trip_command() -> Vec<String> {
+    vec![
+        "C:\\Windows\\System32\\cmd.exe".to_string(),
+        "/Q".to_string(),
+        "/D".to_string(),
+        "/V:ON".to_string(),
+        "/C".to_string(),
+        "echo ready & set /p line= & echo(!line!".to_string(),
+    ]
+}
+
 fn wait_for_frame_count(frames_path: &Path, expected_frames: usize) -> Vec<Message> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -446,11 +457,7 @@ fn legacy_tty_cmd_emits_output_and_accepts_input() {
             "workspace-write",
             cwd.as_path(),
             codex_home.path(),
-            vec![
-                "C:\\Windows\\System32\\cmd.exe".to_string(),
-                "/K".to_string(),
-                "echo ready".to_string(),
-            ],
+            cmd_tty_round_trip_command(),
             cwd.as_path(),
             HashMap::new(),
             Some(10_000),
@@ -464,13 +471,9 @@ fn legacy_tty_cmd_emits_output_and_accepts_input() {
 
         let writer = spawned.session.writer_sender();
         writer
-            .send(b"echo second\n".to_vec())
+            .send(b"second\n".to_vec())
             .await
-            .expect("send second command");
-        writer
-            .send(b"exit\n".to_vec())
-            .await
-            .expect("send exit command");
+            .expect("send stdin line");
         spawned.session.close_stdin();
 
         let (stdout, exit_code) =
@@ -496,11 +499,7 @@ fn legacy_tty_cmd_default_desktop_emits_output_and_accepts_input() {
             "workspace-write",
             cwd.as_path(),
             codex_home.path(),
-            vec![
-                "C:\\Windows\\System32\\cmd.exe".to_string(),
-                "/K".to_string(),
-                "echo ready".to_string(),
-            ],
+            cmd_tty_round_trip_command(),
             cwd.as_path(),
             HashMap::new(),
             Some(10_000),
@@ -514,13 +513,9 @@ fn legacy_tty_cmd_default_desktop_emits_output_and_accepts_input() {
 
         let writer = spawned.session.writer_sender();
         writer
-            .send(b"echo second\n".to_vec())
+            .send(b"second\n".to_vec())
             .await
-            .expect("send second command");
-        writer
-            .send(b"exit\n".to_vec())
-            .await
-            .expect("send exit command");
+            .expect("send stdin line");
         spawned.session.close_stdin();
 
         let (stdout, exit_code) =
