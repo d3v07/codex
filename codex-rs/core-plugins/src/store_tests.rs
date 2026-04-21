@@ -33,6 +33,16 @@ fn write_plugin(root: &Path, dir_name: &str, manifest_name: &str) {
     );
 }
 
+#[cfg(unix)]
+fn symlink_file(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(unix)]
+fn symlink_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 #[test]
 fn try_new_rejects_relative_codex_home() {
     let err = PluginStore::try_new(PathBuf::from("relative"))
@@ -314,5 +324,61 @@ fn install_rejects_manifest_names_that_do_not_match_marketplace_plugin_name() {
     assert_eq!(
         err.to_string(),
         "plugin.json name `manifest-name` does not match marketplace plugin name `different-name`"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn install_preserves_symlinked_files() {
+    let tmp = tempdir().unwrap();
+    write_plugin(tmp.path(), "sample-plugin", "sample-plugin");
+    let source_root = tmp.path().join("sample-plugin");
+    fs::write(source_root.join("target.txt"), "linked target").unwrap();
+    symlink_file(
+        Path::new("target.txt"),
+        &source_root.join("target-link.txt"),
+    );
+
+    let plugin_id = PluginId::new("sample-plugin".to_string(), "debug".to_string()).unwrap();
+    let result = PluginStore::new(tmp.path().to_path_buf())
+        .install(
+            AbsolutePathBuf::try_from(source_root.clone()).unwrap(),
+            plugin_id.clone(),
+        )
+        .unwrap();
+
+    let linked_path = result.installed_path.as_path().join("target-link.txt");
+    let metadata = fs::symlink_metadata(&linked_path).unwrap();
+    assert!(metadata.file_type().is_symlink());
+    assert_eq!(
+        fs::read_link(&linked_path).unwrap(),
+        PathBuf::from("target.txt")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn install_preserves_symlinked_directories() {
+    let tmp = tempdir().unwrap();
+    write_plugin(tmp.path(), "sample-plugin", "sample-plugin");
+    let source_root = tmp.path().join("sample-plugin");
+    fs::create_dir_all(source_root.join("shared")).unwrap();
+    fs::write(source_root.join("shared/SKILL.md"), "shared skill").unwrap();
+    symlink_dir(Path::new("shared"), &source_root.join("skills-linked"));
+
+    let plugin_id = PluginId::new("sample-plugin".to_string(), "debug".to_string()).unwrap();
+    let result = PluginStore::new(tmp.path().to_path_buf())
+        .install(
+            AbsolutePathBuf::try_from(source_root.clone()).unwrap(),
+            plugin_id.clone(),
+        )
+        .unwrap();
+
+    let linked_path = result.installed_path.as_path().join("skills-linked");
+    let metadata = fs::symlink_metadata(&linked_path).unwrap();
+    assert!(metadata.file_type().is_symlink());
+    assert_eq!(
+        fs::read_link(&linked_path).unwrap(),
+        PathBuf::from("shared")
     );
 }
