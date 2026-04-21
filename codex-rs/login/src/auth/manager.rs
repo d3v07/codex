@@ -24,9 +24,7 @@ use codex_protocol::config_types::ModelProviderAuthInfo;
 
 use super::external_bearer::BearerTokenRefresher;
 use super::revoke::revoke_auth_tokens;
-pub use crate::auth::agent_identity::AgentIdentityAccountInfo;
 pub use crate::auth::agent_identity::AgentIdentityAuth;
-pub use crate::auth::agent_identity::AgentIdentityRuntimeState;
 pub use crate::auth::storage::AgentIdentityAuthRecord;
 pub use crate::auth::storage::AuthDotJson;
 use crate::auth::storage::AuthStorageBackend;
@@ -342,9 +340,7 @@ impl CodexAuth {
     /// Returns `None` if Codex backend auth does not expose an account id.
     pub fn get_account_id(&self) -> Option<String> {
         match self {
-            Self::AgentIdentity(auth) => auth
-                .account_info()
-                .and_then(|account_info| account_info.account_id.clone()),
+            Self::AgentIdentity(auth) => Some(auth.account_id().to_string()),
             _ => self.get_current_token_data().and_then(|t| t.account_id),
         }
     }
@@ -352,9 +348,7 @@ impl CodexAuth {
     /// Returns false if Codex backend auth omits the FedRAMP claim.
     pub fn is_fedramp_account(&self) -> bool {
         match self {
-            Self::AgentIdentity(auth) => auth
-                .account_info()
-                .is_some_and(|account_info| account_info.is_fedramp_account),
+            Self::AgentIdentity(auth) => auth.is_fedramp_account(),
             _ => self
                 .get_current_token_data()
                 .is_some_and(|t| t.id_token.is_fedramp_account()),
@@ -364,9 +358,7 @@ impl CodexAuth {
     /// Returns `None` if Codex backend auth does not expose an account email.
     pub fn get_account_email(&self) -> Option<String> {
         match self {
-            Self::AgentIdentity(auth) => auth
-                .account_info()
-                .and_then(|account_info| account_info.email.clone()),
+            Self::AgentIdentity(auth) => Some(auth.email().to_string()),
             _ => self.get_current_token_data().and_then(|t| t.id_token.email),
         }
     }
@@ -374,24 +366,19 @@ impl CodexAuth {
     /// Returns `None` if Codex backend auth does not expose a ChatGPT user id.
     pub fn get_chatgpt_user_id(&self) -> Option<String> {
         match self {
-            Self::AgentIdentity(auth) => auth
-                .account_info()
-                .and_then(|account_info| account_info.chatgpt_user_id.clone()),
+            Self::AgentIdentity(auth) => Some(auth.chatgpt_user_id().to_string()),
             _ => self
                 .get_current_token_data()
                 .and_then(|t| t.id_token.chatgpt_user_id),
         }
     }
 
-    /// Account-facing plan classification derived from the current token.
+    /// Account-facing plan classification derived from the current auth.
     /// Returns a high-level `AccountPlanType` (e.g., Free/Plus/Pro/Team/…)
-    /// mapped from the ID token's internal plan value. Prefer this when you
-    /// need to make UI or product decisions based on the user's subscription.
-    /// When ChatGPT auth is active but the token omits the plan claim, report
-    /// `Unknown` instead of treating the account as invalid.
+    /// for UI or product decisions based on the user's subscription.
     pub fn account_plan_type(&self) -> Option<AccountPlanType> {
-        if matches!(self, Self::AgentIdentity(_)) {
-            return Some(AccountPlanType::Unknown);
+        if let Self::AgentIdentity(auth) = self {
+            return Some(auth.plan_type());
         }
 
         let map_known = |kp: &InternalKnownPlan| match kp {
@@ -526,6 +513,7 @@ pub async fn logout_with_revoke(
         codex_home.to_path_buf(),
         /*enable_codex_api_key_env*/ false,
         auth_credentials_store_mode,
+        /*chatgpt_base_url*/ None,
     )
     .logout_with_revoke()
     .await
@@ -593,6 +581,7 @@ pub fn load_auth_dot_json(
 pub struct AuthConfig {
     pub codex_home: PathBuf,
     pub auth_credentials_store_mode: AuthCredentialsStoreMode,
+    pub chatgpt_base_url: Option<String>,
     pub forced_login_method: Option<ForcedLoginMethod>,
     pub forced_chatgpt_workspace_id: Option<String>,
 }
@@ -603,7 +592,9 @@ pub fn enforce_login_restrictions(config: &AuthConfig) -> std::io::Result<()> {
         /*enable_codex_api_key_env*/ true,
         config.auth_credentials_store_mode,
     )?
-    else {
+    .and_then(|auth| {
+        AuthManager::initialize_loaded_auth_runtime(auth, config.chatgpt_base_url.clone())
+    }) else {
         return Ok(());
     };
 
@@ -943,9 +934,6 @@ impl AuthDotJson {
         if self.openai_api_key.is_some() {
             return ApiAuthMode::ApiKey;
         }
-        if self.agent_identity.is_some() {
-            return ApiAuthMode::AgentIdentity;
-        }
         ApiAuthMode::Chatgpt
     }
 
@@ -1273,6 +1261,7 @@ impl AuthManager {
         codex_home: PathBuf,
         enable_codex_api_key_env: bool,
         auth_credentials_store_mode: AuthCredentialsStoreMode,
+        chatgpt_base_url: Option<String>,
     ) -> Self {
         let (auth_state_tx, _) = watch::channel(());
         let managed_auth = load_auth(
@@ -1281,8 +1270,9 @@ impl AuthManager {
             auth_credentials_store_mode,
         )
         .ok()
-        .flatten();
-        let manager = Self {
+        .flatten()
+        .and_then(|auth| Self::initialize_loaded_auth_runtime(auth, chatgpt_base_url.clone()));
+        Self {
             codex_home,
             inner: RwLock::new(CachedAuth {
                 auth: managed_auth,
@@ -1291,15 +1281,11 @@ impl AuthManager {
             enable_codex_api_key_env,
             auth_credentials_store_mode,
             forced_chatgpt_workspace_id: RwLock::new(None),
-            chatgpt_base_url: RwLock::new(None),
+            chatgpt_base_url: RwLock::new(chatgpt_base_url),
             refresh_lock: Semaphore::new(/*permits*/ 1),
             external_auth: RwLock::new(None),
             auth_state_tx,
-        };
-        if let Err(err) = manager.initialize_auth_runtime_blocking() {
-            tracing::error!("Failed to initialize auth runtime: {err}");
         }
-        manager
     }
 
     /// Create an AuthManager with a specific CodexAuth, for testing only.
@@ -1479,19 +1465,26 @@ impl AuthManager {
     }
 
     fn load_auth_from_storage(&self) -> Option<CodexAuth> {
-        let auth = load_auth(
+        load_auth(
             &self.codex_home,
             self.enable_codex_api_key_env,
             self.auth_credentials_store_mode,
         )
         .ok()
-        .flatten();
-        if let Some(auth) = auth.as_ref()
-            && let Err(err) = auth.initialize_runtime_blocking(self.chatgpt_base_url())
-        {
+        .flatten()
+        .and_then(|auth| Self::initialize_loaded_auth_runtime(auth, self.chatgpt_base_url()))
+    }
+
+    fn initialize_loaded_auth_runtime(
+        auth: CodexAuth,
+        chatgpt_base_url: Option<String>,
+    ) -> Option<CodexAuth> {
+        if let Err(err) = auth.initialize_runtime_blocking(chatgpt_base_url) {
             tracing::error!("Failed to initialize auth runtime: {err}");
+            None
+        } else {
+            Some(auth)
         }
-        auth
     }
 
     fn set_cached_auth(&self, new_auth: Option<CodexAuth>) -> bool {
@@ -1618,6 +1611,7 @@ impl AuthManager {
             codex_home,
             enable_codex_api_key_env,
             auth_credentials_store_mode,
+            /*chatgpt_base_url*/ None,
         ))
     }
 
@@ -1626,16 +1620,13 @@ impl AuthManager {
         config: &impl AuthManagerConfig,
         enable_codex_api_key_env: bool,
     ) -> Arc<Self> {
-        let auth_manager = Self::shared(
+        let auth_manager = Arc::new(Self::new(
             config.codex_home(),
             enable_codex_api_key_env,
             config.cli_auth_credentials_store_mode(),
-        );
+            config.chatgpt_base_url(),
+        ));
         auth_manager.set_forced_chatgpt_workspace_id(config.forced_chatgpt_workspace_id());
-        auth_manager.set_chatgpt_backend_base_url(config.chatgpt_base_url());
-        if let Err(err) = auth_manager.initialize_auth_runtime_blocking() {
-            tracing::error!("Failed to initialize auth runtime: {err}");
-        }
         auth_manager
     }
 

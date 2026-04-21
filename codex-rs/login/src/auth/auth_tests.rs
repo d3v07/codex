@@ -607,6 +607,7 @@ async fn build_config(
     AuthConfig {
         codex_home: codex_home.to_path_buf(),
         auth_credentials_store_mode: AuthCredentialsStoreMode::File,
+        chatgpt_base_url: None,
         forced_login_method,
         forced_chatgpt_workspace_id,
     }

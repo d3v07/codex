@@ -881,6 +881,7 @@ mod tests {
             tmp.path().to_path_buf(),
             /*enable_codex_api_key_env*/ false,
             AuthCredentialsStoreMode::File,
+            /*chatgpt_base_url*/ None,
         ))
     }
 
@@ -905,6 +906,7 @@ mod tests {
             tmp.path().to_path_buf(),
             /*enable_codex_api_key_env*/ false,
             AuthCredentialsStoreMode::File,
+            /*chatgpt_base_url*/ None,
         ))
     }
 
@@ -1013,6 +1015,7 @@ mod tests {
                 home.path().to_path_buf(),
                 /*enable_codex_api_key_env*/ false,
                 AuthCredentialsStoreMode::File,
+                /*chatgpt_base_url*/ None,
             )),
             _home: home,
         }
@@ -1417,6 +1420,7 @@ enabled = false
             auth_home.path().to_path_buf(),
             /*enable_codex_api_key_env*/ false,
             AuthCredentialsStoreMode::File,
+            /*chatgpt_base_url*/ None,
         ));
 
         write_auth_json(
@@ -1489,6 +1493,7 @@ enabled = false
             auth_home.path().to_path_buf(),
             /*enable_codex_api_key_env*/ false,
             AuthCredentialsStoreMode::File,
+            /*chatgpt_base_url*/ None,
         ));
 
         write_auth_json(
@@ -1619,6 +1624,7 @@ enabled = false
             auth_home.path().to_path_buf(),
             /*enable_codex_api_key_env*/ false,
             AuthCredentialsStoreMode::File,
+            /*chatgpt_base_url*/ None,
         ));
 
         let fetcher = Arc::new(UnauthorizedFetcher {

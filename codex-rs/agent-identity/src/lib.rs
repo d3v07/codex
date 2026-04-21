@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -20,6 +21,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha512;
+
+const AGENT_TASK_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stored key material for a registered agent identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +117,10 @@ pub fn register_agent_task_blocking(
         timestamp,
     };
 
-    let response: RegisterTaskResponse = reqwest::blocking::Client::new()
+    let response: RegisterTaskResponse = reqwest::blocking::Client::builder()
+        .timeout(AGENT_TASK_REGISTRATION_TIMEOUT)
+        .build()
+        .context("failed to build agent task registration client")?
         .post(agent_task_registration_url(
             chatgpt_base_url,
             key.agent_runtime_id,
