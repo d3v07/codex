@@ -26,6 +26,7 @@ use std::process::Command;
 
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
+use codex_protocol::permissions::is_preserved_path_name;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::WritableRoot;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -1049,7 +1050,7 @@ fn is_within_allowed_write_paths(path: &Path, allowed_write_paths: &[PathBuf]) -
 }
 
 fn transient_empty_preserved_file_metadata(path: &Path) -> Option<Metadata> {
-    if !has_preserved_path_name(path) {
+    if !path.file_name().is_some_and(is_preserved_path_name) {
         return None;
     }
 
@@ -1059,11 +1060,6 @@ fn transient_empty_preserved_file_metadata(path: &Path) -> Option<Metadata> {
     } else {
         None
     }
-}
-
-fn has_preserved_path_name(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == ".git" || name == ".agents" || name == ".codex")
 }
 
 fn first_writable_symlink_component_in_path(
