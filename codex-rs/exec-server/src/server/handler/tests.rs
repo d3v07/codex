@@ -174,8 +174,8 @@ async fn long_poll_read_fails_after_session_resume() {
         .exec(exec_params_with_argv(
             "proc-long-poll",
             shell_argv(
-                "sleep 0.1; printf resumed",
-                "ping -n 2 127.0.0.1 >NUL && echo resumed",
+                "sleep 2; printf resumed",
+                "ping -n 3 127.0.0.1 >NUL && echo resumed",
             ),
         ))
         .await
