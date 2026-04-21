@@ -3,7 +3,7 @@
 //! The app stores conversation history as `HistoryCell`s, but it also writes finalized history into
 //! terminal scrollback for the normal chat view. When the terminal width changes, this module uses
 //! the stored cells as source, clears the Codex-owned terminal history, and re-emits the transcript
-//! at the new width.
+//! for the new terminal size.
 //!
 //! Streaming output is the fragile part of this lifecycle. Active streams first appear as transient
 //! stream cells, then consolidate into source-backed finalized cells. Resize work that happens
@@ -131,9 +131,12 @@ impl App {
 
     /// Record terminal size changes and schedule any resize-sensitive transcript work.
     ///
-    /// Width changes are the only reason to rebuild scrollback, but height changes still refresh
-    /// the status line. The first observed width initializes resize tracking without scheduling a
-    /// rebuild, because there is no previously emitted width to repair yet.
+    /// Width changes need a rebuild because transcript wrapping changes. Height changes need the
+    /// same source-backed rebuild because inline terminal scrollback is not a retained view: a tmux
+    /// split can remove rows from the visible pane, and closing that split exposes blank rows unless
+    /// Codex re-emits the transcript from stored cells. The first observed width initializes resize
+    /// tracking without scheduling a rebuild, because there is no previously emitted width to repair
+    /// yet.
     pub(super) fn handle_draw_size_change(
         &mut self,
         size: ratatui::layout::Size,
@@ -141,8 +144,12 @@ impl App {
         frame_requester: &tui::FrameRequester,
     ) -> bool {
         let width = self.transcript_reflow.note_width(size.width);
-        if width.changed {
+        let height_changed = size.height != last_known_screen_size.height;
+        let should_rebuild_transcript = width.changed || height_changed;
+        if width.changed || width.initialized {
             self.chat_widget.on_terminal_resize(size.width);
+        }
+        if should_rebuild_transcript {
             if self.terminal_resize_reflow_enabled() {
                 if self.should_mark_reflow_as_stream_time() {
                     self.transcript_reflow.mark_resize_requested_during_stream();
@@ -152,11 +159,9 @@ impl App {
                 } else {
                     frame_requester.schedule_frame_in(TRANSCRIPT_REFLOW_DEBOUNCE);
                 }
-            } else {
+            } else if width.changed {
                 self.transcript_reflow.clear();
             }
-        } else if width.initialized {
-            self.chat_widget.on_terminal_resize(size.width);
         }
         if size != last_known_screen_size {
             self.refresh_status_line();
@@ -164,7 +169,7 @@ impl App {
         if self.terminal_resize_reflow_enabled() {
             self.maybe_clear_resize_reflow_without_terminal();
         }
-        width.changed
+        should_rebuild_transcript
     }
 
     fn maybe_clear_resize_reflow_without_terminal(&mut self) {
@@ -186,14 +191,15 @@ impl App {
 
     pub(super) fn handle_draw_pre_render(&mut self, tui: &mut tui::Tui) -> Result<()> {
         let size = tui.terminal.size()?;
-        let width_changed = self.handle_draw_size_change(
+        let should_rebuild_transcript = self.handle_draw_size_change(
             size,
             tui.terminal.last_known_screen_size,
             &tui.frame_requester(),
         );
-        if width_changed && self.terminal_resize_reflow_enabled() {
-            // Width-sensitive history inserts queued before this frame may be wrapped for the old
-            // viewport. Drop them and let resize reflow rebuild from transcript cells.
+        if should_rebuild_transcript && self.terminal_resize_reflow_enabled() {
+            // Resize-sensitive history inserts queued before this frame may be wrapped for the old
+            // viewport or targeted at rows no longer visible. Drop them and let resize reflow
+            // rebuild from transcript cells.
             tui.clear_pending_history_lines();
         }
         self.maybe_run_resize_reflow(tui)?;

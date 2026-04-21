@@ -10733,6 +10733,27 @@ guardian_approval = true
     }
 
     #[tokio::test]
+    async fn height_resize_schedules_transcript_reflow() {
+        let mut app = make_test_app().await;
+        let _ = app.config.features.enable(Feature::TerminalResizeReflow);
+        let frame_requester = crate::tui::FrameRequester::test_dummy();
+
+        app.transcript_reflow
+            .set_last_render_width_for_test(/*width*/ 120);
+        let should_rebuild_transcript = app.handle_draw_size_change(
+            Size::new(/*width*/ 120, /*height*/ 25),
+            Size::new(/*width*/ 120, /*height*/ 40),
+            &frame_requester,
+        );
+
+        assert!(should_rebuild_transcript);
+        assert!(
+            app.transcript_reflow.has_pending_reflow(),
+            "height-only resize should rebuild transcript rows exposed by terminal split changes",
+        );
+    }
+
+    #[tokio::test]
     async fn resize_reflow_repro_marks_stream_time_before_consolidation() {
         let mut app = make_test_app().await;
         app.transcript_cells.push(Arc::new(AgentMessageCell::new(

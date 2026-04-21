@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::io::Result;
 use std::io::Stdout;
+use std::io::Write;
 use std::io::stdin;
 use std::io::stdout;
 use std::panic;
@@ -70,8 +71,114 @@ fn should_emit_notification(condition: NotificationCondition, terminal_focused: 
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::io::Write;
+    use std::ops::Range;
+
+    use super::Tui;
     use super::should_emit_notification;
+    use crate::custom_terminal::Terminal as CustomTerminal;
     use codex_config::types::NotificationCondition;
+    use ratatui::backend::Backend;
+    use ratatui::backend::ClearType;
+    use ratatui::backend::WindowSize;
+    use ratatui::buffer::Cell;
+    use ratatui::layout::Position;
+    use ratatui::layout::Rect;
+    use ratatui::layout::Size;
+
+    #[derive(Debug)]
+    struct RecordingBackend {
+        size: Size,
+        cursor_position: Position,
+        clear_positions: Vec<Position>,
+        scrolls_up: Vec<(Range<u16>, u16)>,
+    }
+
+    impl RecordingBackend {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                size: Size::new(width, height),
+                cursor_position: Position { x: 0, y: 0 },
+                clear_positions: Vec::new(),
+                scrolls_up: Vec::new(),
+            }
+        }
+
+        fn set_size(&mut self, width: u16, height: u16) {
+            self.size = Size::new(width, height);
+        }
+    }
+
+    impl Write for RecordingBackend {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Backend for RecordingBackend {
+        fn draw<'a, I>(&mut self, _content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Ok(self.cursor_position)
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.cursor_position = position.into();
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            assert_eq!(clear_type, ClearType::AfterCursor);
+            self.clear_positions.push(self.cursor_position);
+            Ok(())
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Ok(self.size)
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            Ok(WindowSize {
+                columns_rows: self.size,
+                pixels: Size::new(/*width*/ 640, /*height*/ 480),
+            })
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn scroll_region_up(&mut self, region: Range<u16>, scroll_by: u16) -> io::Result<()> {
+            self.scrolls_up.push((region, scroll_by));
+            Ok(())
+        }
+
+        fn scroll_region_down(&mut self, _region: Range<u16>, _scroll_by: u16) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn unfocused_notification_condition_is_suppressed_when_focused() {
@@ -95,6 +202,71 @@ mod tests {
             NotificationCondition::Unfocused,
             /*terminal_focused*/ false
         ));
+    }
+
+    #[test]
+    fn height_shrink_reanchors_inline_viewport_without_scrolling_visible_rows() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(0, 7, 80, 3));
+        terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 6);
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport(&mut terminal, /*height*/ 3, /*is_zellij*/ false)
+                .expect("update viewport");
+
+        assert!(!needs_full_repaint);
+        assert_eq!(terminal.viewport_area, Rect::new(0, 3, 80, 3));
+        assert!(terminal.backend().scrolls_up.is_empty());
+        assert_eq!(
+            terminal.backend().clear_positions,
+            vec![Position { x: 0, y: 3 }]
+        );
+    }
+
+    #[test]
+    fn stable_height_viewport_growth_still_scrolls_history_above_viewport() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(0, 7, 80, 3));
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport(&mut terminal, /*height*/ 5, /*is_zellij*/ false)
+                .expect("update viewport");
+
+        assert!(!needs_full_repaint);
+        assert_eq!(terminal.viewport_area, Rect::new(0, 5, 80, 5));
+        assert_eq!(terminal.backend().scrolls_up, vec![(0..7, 2)]);
+        assert_eq!(
+            terminal.backend().clear_positions,
+            vec![Position { x: 0, y: 5 }]
+        );
+    }
+
+    #[test]
+    fn height_growth_reanchors_bottom_aligned_inline_viewport() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 6,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(0, 3, 80, 3));
+        terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 10);
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport(&mut terminal, /*height*/ 3, /*is_zellij*/ false)
+                .expect("update viewport");
+
+        assert!(!needs_full_repaint);
+        assert_eq!(terminal.viewport_area, Rect::new(0, 7, 80, 3));
+        assert!(terminal.backend().scrolls_up.is_empty());
+        assert_eq!(
+            terminal.backend().clear_positions,
+            vec![Position { x: 0, y: 3 }]
+        );
     }
 }
 
@@ -514,32 +686,48 @@ impl Tui {
     /// the viewport would extend past the bottom of the screen. Returns `true` when
     /// the caller must invalidate the diff buffer (Zellij mode), because the scroll
     /// was performed with raw newlines that ratatui cannot track.
-    fn update_inline_viewport(
-        terminal: &mut Terminal,
+    fn update_inline_viewport<B>(
+        terminal: &mut CustomTerminal<B>,
         height: u16,
         is_zellij: bool,
-    ) -> Result<bool> {
+    ) -> Result<bool>
+    where
+        B: Backend + Write,
+    {
         let size = terminal.size()?;
         let mut needs_full_repaint = false;
+        let terminal_height_shrank = size.height < terminal.last_known_screen_size.height;
+        let terminal_height_grew = size.height > terminal.last_known_screen_size.height;
+        let viewport_was_bottom_aligned =
+            terminal.viewport_area.bottom() == terminal.last_known_screen_size.height;
+        let previous_area = terminal.viewport_area;
 
         let mut area = terminal.viewport_area;
         area.height = height.min(size.height);
         area.width = size.width;
         if area.bottom() > size.height {
             let scroll_by = area.bottom() - size.height;
-            if is_zellij {
-                Self::scroll_zellij_expanded_viewport(terminal, size, scroll_by)?;
-                needs_full_repaint = true;
-            } else {
-                terminal
-                    .backend_mut()
-                    .scroll_region_up(0..area.top(), scroll_by)?;
+            if !terminal_height_shrank {
+                if is_zellij {
+                    Self::scroll_zellij_expanded_viewport(terminal, size, scroll_by)?;
+                    needs_full_repaint = true;
+                } else {
+                    terminal
+                        .backend_mut()
+                        .scroll_region_up(0..area.top(), scroll_by)?;
+                }
             }
+            area.y = size.height - area.height;
+        } else if terminal_height_grew && viewport_was_bottom_aligned {
             area.y = size.height - area.height;
         }
         if area != terminal.viewport_area {
-            // TODO(nornagon): probably this could be collapsed with the clear + set_viewport_area above.
-            terminal.clear()?;
+            let clear_position = if terminal_height_grew && viewport_was_bottom_aligned {
+                previous_area.as_position()
+            } else {
+                area.as_position()
+            };
+            terminal.clear_after_position(clear_position)?;
             terminal.set_viewport_area(area);
         }
 
@@ -550,11 +738,14 @@ impl Tui {
     /// newlines at the screen bottom. This is the Zellij-safe alternative to
     /// `scroll_region_up`, which relies on DECSTBM sequences Zellij does not
     /// support.
-    fn scroll_zellij_expanded_viewport(
-        terminal: &mut Terminal,
+    fn scroll_zellij_expanded_viewport<B>(
+        terminal: &mut CustomTerminal<B>,
         size: Size,
         scroll_by: u16,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        B: Backend + Write,
+    {
         crossterm::queue!(
             terminal.backend_mut(),
             crossterm::cursor::MoveTo(0, size.height.saturating_sub(1))
