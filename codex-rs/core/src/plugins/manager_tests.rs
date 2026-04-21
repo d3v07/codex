@@ -66,6 +66,11 @@ fn write_plugin(root: &Path, dir_name: &str, manifest_name: &str) {
     );
 }
 
+#[cfg(unix)]
+fn symlink_file(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 fn init_git_repo(repo: &Path) {
     run_git(repo, &["init"]);
     run_git(repo, &["config", "user.email", "codex-test@example.com"]);
@@ -1072,6 +1077,57 @@ async fn install_plugin_uses_manifest_version_for_non_curated_plugins() {
             installed_path: AbsolutePathBuf::try_from(installed_path).unwrap(),
             auth_policy: MarketplacePluginAuthPolicy::OnInstall,
         }
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn install_plugin_preserves_symlinks_from_local_marketplace_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_root = tmp.path().join("repo");
+    fs::create_dir_all(repo_root.join(".git")).unwrap();
+    fs::create_dir_all(repo_root.join(".agents/plugins")).unwrap();
+    write_plugin(&repo_root, "sample-plugin", "sample-plugin");
+    let source_root = repo_root.join("sample-plugin");
+    fs::write(source_root.join("target.txt"), "linked target").unwrap();
+    symlink_file(
+        Path::new("target.txt"),
+        &source_root.join("target-link.txt"),
+    );
+    fs::write(
+        repo_root.join(".agents/plugins/marketplace.json"),
+        r#"{
+  "name": "debug",
+  "plugins": [
+    {
+      "name": "sample-plugin",
+      "source": {
+        "source": "local",
+        "path": "./sample-plugin"
+      }
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let result = PluginsManager::new(tmp.path().to_path_buf())
+        .install_plugin(PluginInstallRequest {
+            plugin_name: "sample-plugin".to_string(),
+            marketplace_path: AbsolutePathBuf::try_from(
+                repo_root.join(".agents/plugins/marketplace.json"),
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+
+    let linked_path = result.installed_path.as_path().join("target-link.txt");
+    let metadata = fs::symlink_metadata(&linked_path).unwrap();
+    assert!(metadata.file_type().is_symlink());
+    assert_eq!(
+        fs::read_link(&linked_path).unwrap(),
+        Path::new("target.txt")
     );
 }
 
