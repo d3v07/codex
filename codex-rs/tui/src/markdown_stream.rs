@@ -1,7 +1,7 @@
-//! Newline-gated streaming accumulator for markdown source.
+//! Collects markdown stream source at newline boundaries.
 //!
 //! `MarkdownStreamCollector` buffers incoming token deltas and exposes a commit boundary at each
-//! newline.  The stream controllers (`streaming/controller.rs`) call `commit_complete_source()`
+//! newline. The stream controllers (`streaming/controller.rs`) call `commit_complete_source()`
 //! after each newline-bearing delta to obtain the completed prefix for re-rendering, leaving the
 //! trailing incomplete line in the buffer for the next delta.
 //!
@@ -17,13 +17,16 @@ use std::path::PathBuf;
 #[cfg(test)]
 use crate::markdown;
 
-/// Newline-gated accumulator that buffers raw markdown source and commits only completed lines
-/// (terminated by `\n`).
+/// Newline-gated accumulator that buffers raw markdown source and commits only completed lines.
 ///
 /// The buffer tracks how many source bytes have already been committed via
 /// `committed_source_len`, so each `commit_complete_source()` call returns only the newly
-/// completed portion.  This design lets the stream controller re-render the entire accumulated
+/// completed portion. This design lets the stream controller re-render the entire accumulated
 /// source while only appending new content.
+///
+/// The collector does not parse markdown in production. It only defines stable source boundaries;
+/// rendering lives in the stream controllers so width changes can re-render from one accumulated
+/// source string.
 pub(crate) struct MarkdownStreamCollector {
     buffer: String,
     committed_source_len: usize,
@@ -77,6 +80,10 @@ impl MarkdownStreamCollector {
     }
 
     /// Commit newly completed raw markdown source up to the last newline.
+    ///
+    /// This returns only source that has not been returned by a previous commit. Calling it after a
+    /// delta without a newline returns `None`, which prevents the live stream from rendering
+    /// incomplete markdown blocks that may change meaning when the rest of the line arrives.
     pub fn commit_complete_source(&mut self) -> Option<String> {
         let commit_end = self.buffer.rfind('\n').map(|idx| idx + 1)?;
         if commit_end <= self.committed_source_len {
@@ -91,7 +98,9 @@ impl MarkdownStreamCollector {
     /// Finalize the stream and return any remaining raw source.
     ///
     /// Ensures the returned source chunk is newline-terminated when non-empty so callers can
-    /// safely run markdown block parsing on the final chunk.
+    /// safely run markdown block parsing on the final chunk. This method clears the collector;
+    /// callers should not invoke it until the stream is truly complete or interrupted output is
+    /// being intentionally consolidated.
     pub fn finalize_and_drain_source(&mut self) -> String {
         if self.committed_source_len >= self.buffer.len() {
             self.clear();

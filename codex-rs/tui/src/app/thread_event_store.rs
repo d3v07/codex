@@ -1,3 +1,15 @@
+//! Stores per-thread app-server events that must survive UI thread switches.
+//!
+//! The TUI can detach from one thread and attach to another without losing pending interactive
+//! state such as approval prompts, request-user-input prompts, hook notifications, feedback
+//! submission status, and active-turn metadata. This module keeps that replayable state beside the
+//! latest thread snapshot so rebuilding a `ChatWidget` for a thread does not require asking the
+//! app-server to resend every transient event.
+//!
+//! The store is intentionally bounded. If the buffer evicts app-server requests, the pending replay
+//! tracker is notified so answered or no-longer-replayable prompts are not resurrected during a
+//! later thread switch.
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -26,6 +38,12 @@ pub(super) struct ThreadEventSnapshot {
     pub(super) input_state: Option<ThreadInputState>,
 }
 
+/// Buffered event that can be replayed into a rebuilt thread UI.
+///
+/// Notifications and requests come from the app-server stream, history entry responses come from
+/// explicit history fetches, and feedback events are local UI state. The replay rules are not the
+/// same for every variant: app-server requests are filtered through `PendingInteractiveReplayState`
+/// so completed approvals and answered user-input prompts do not reappear.
 #[derive(Debug, Clone)]
 pub(super) enum ThreadBufferedEvent {
     Notification(ServerNotification),
@@ -34,6 +52,11 @@ pub(super) enum ThreadBufferedEvent {
     FeedbackSubmission(FeedbackThreadEvent),
 }
 
+/// Result of a feedback submission that belongs to a specific thread.
+///
+/// Feedback submission is initiated locally, but the visible status needs to survive thread
+/// switches in the same way as app-server events. The event stores both routing metadata and the
+/// final result so the rebuilt UI can show the same feedback state without resubmitting anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FeedbackThreadEvent {
     pub(super) category: FeedbackCategory,
@@ -42,6 +65,12 @@ pub(super) struct FeedbackThreadEvent {
     pub(super) result: Result<String, String>,
 }
 
+/// Bounded replay store for one thread's app-server and local UI events.
+///
+/// `session` and `turns` represent the latest authoritative snapshot. `buffer` contains transient
+/// events that may not be present in that snapshot but still matter to the UI. `active_turn_id` is
+/// derived from turn lifecycle notifications and snapshots so side-thread status can be computed
+/// without scanning the whole buffer on every draw.
 #[derive(Debug)]
 pub(super) struct ThreadEventStore {
     pub(super) session: Option<ThreadSessionState>,
@@ -55,6 +84,12 @@ pub(super) struct ThreadEventStore {
 }
 
 impl ThreadEventStore {
+    /// Return whether a buffered event remains meaningful after a fresh session snapshot arrives.
+    ///
+    /// Session refresh replaces authoritative thread data, so ordinary replayed notifications can
+    /// be dropped. Pending requests, hook lifecycle notices, and feedback status are retained
+    /// because they represent UI obligations or local state that the snapshot does not fully
+    /// replace.
     pub(super) fn event_survives_session_refresh(event: &ThreadBufferedEvent) -> bool {
         matches!(
             event,
@@ -65,6 +100,11 @@ impl ThreadEventStore {
         )
     }
 
+    /// Create an empty event store with a bounded replay buffer.
+    ///
+    /// The same capacity is used for both the channel and the retained buffer. Setting this too low
+    /// can evict pending prompts before they are answered; setting it very high increases memory
+    /// retained for inactive threads.
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             session: None,
@@ -90,11 +130,20 @@ impl ThreadEventStore {
         store
     }
 
+    /// Replace the authoritative session snapshot and associated turn list.
+    ///
+    /// This does not clear the transient event buffer. Call `rebase_buffer_after_session_refresh`
+    /// when the caller has received a fresh snapshot and wants to discard events made obsolete by
+    /// that snapshot.
     pub(super) fn set_session(&mut self, session: ThreadSessionState, turns: Vec<Turn>) {
         self.session = Some(session);
         self.set_turns(turns);
     }
 
+    /// Drop buffered events that are obsolete after a session refresh.
+    ///
+    /// This is the narrow cleanup step that keeps local obligations, such as pending approvals,
+    /// while removing transient notifications that the refreshed turn list already represents.
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
         self.buffer.retain(Self::event_survives_session_refresh);
     }
@@ -108,6 +157,11 @@ impl ThreadEventStore {
         self.turns = turns;
     }
 
+    /// Buffer an app-server notification and update derived replay metadata.
+    ///
+    /// Turn lifecycle notifications maintain `active_turn_id`. Interactive replay metadata is
+    /// updated before insertion so later snapshots know whether pending requests should still be
+    /// shown.
     pub(super) fn push_notification(&mut self, notification: ServerNotification) {
         self.pending_interactive_replay
             .note_server_notification(&notification);
@@ -136,6 +190,11 @@ impl ThreadEventStore {
         }
     }
 
+    /// Buffer an app-server request that may need to be replayed after a thread switch.
+    ///
+    /// The pending replay tracker observes both insertion and eviction. Bypassing this method for
+    /// interactive requests would make answered approvals or user-input prompts reappear at the
+    /// wrong time.
     pub(super) fn push_request(&mut self, request: ServerRequest) {
         self.pending_interactive_replay
             .note_server_request(&request);
@@ -149,6 +208,10 @@ impl ThreadEventStore {
         }
     }
 
+    /// Return pending requests that should be replayed into a newly built thread UI.
+    ///
+    /// The returned requests are cloned because the rebuilt UI owns its replay input, while the
+    /// store must keep its buffer for future thread switches.
     pub(super) fn pending_replay_requests(&self) -> Vec<ServerRequest> {
         self.buffer
             .iter()
@@ -168,6 +231,11 @@ impl ThreadEventStore {
             .collect()
     }
 
+    /// Apply a rollback response as the new authoritative thread state.
+    ///
+    /// Rollback invalidates buffered transient events because their turn context may no longer
+    /// exist. Keeping them would allow prompts or notifications from discarded turns to leak into
+    /// the restored thread UI.
     pub(super) fn apply_thread_rollback(&mut self, response: &ThreadRollbackResponse) {
         self.turns = response.thread.turns.clone();
         self.buffer.clear();
@@ -175,6 +243,11 @@ impl ThreadEventStore {
         self.active_turn_id = None;
     }
 
+    /// Build a replay snapshot for reconstructing this thread's UI.
+    ///
+    /// The snapshot includes authoritative session data plus only the buffered events that are
+    /// still replayable. App-server requests are filtered so completed interactive prompts are not
+    /// resurrected.
     pub(super) fn snapshot(&self) -> ThreadEventSnapshot {
         ThreadEventSnapshot {
             session: self.session.clone(),
@@ -217,6 +290,10 @@ impl ThreadEventStore {
             .has_pending_thread_approvals()
     }
 
+    /// Return whether this thread still owes a user-visible side-parent action.
+    ///
+    /// User input takes precedence over approval because a prompt asking the user to choose from
+    /// options is more specific than a generic approval-needed badge.
     pub(super) fn side_parent_pending_status(&self) -> Option<SideParentStatus> {
         if self
             .pending_interactive_replay
@@ -242,6 +319,11 @@ impl ThreadEventStore {
     }
 }
 
+/// Channel and shared store used by app-server event forwarding for one thread.
+///
+/// The sender is handed to producers, while the receiver is owned by the active app loop. The store
+/// is shared so thread-switching code can snapshot or update replay state without draining the
+/// channel.
 #[derive(Debug)]
 pub(super) struct ThreadEventChannel {
     pub(super) sender: mpsc::Sender<ThreadBufferedEvent>,

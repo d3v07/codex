@@ -1,3 +1,15 @@
+//! Connects terminal resize events to source-backed transcript scrollback rebuilds.
+//!
+//! The app stores conversation history as `HistoryCell`s, but it also writes finalized history into
+//! terminal scrollback for the normal chat view. When the terminal width changes, this module uses
+//! the stored cells as source, clears the Codex-owned terminal history, and re-emits the transcript
+//! at the new width.
+//!
+//! Streaming output is the fragile part of this lifecycle. Active streams first appear as transient
+//! stream cells, then consolidate into source-backed finalized cells. Resize work that happens
+//! before consolidation is marked as stream-time work so consolidation can force one final rebuild
+//! from the finalized source.
+
 use std::time::Instant;
 
 use codex_features::Feature;
@@ -68,7 +80,13 @@ impl App {
         self.transcript_reflow.schedule_debounced()
     }
 
-    /// After stream consolidation, force a follow-up reflow if the stream saw a resize.
+    /// Finish stream consolidation by repairing any resize work that happened during streaming.
+    ///
+    /// This is called after agent-message stream cells have either been replaced by an
+    /// `AgentMarkdownCell` or found to need no replacement. If a resize happened while the stream
+    /// was active or while its transient cells were still present, this method runs an immediate
+    /// source-backed reflow so terminal scrollback reflects the finalized cell instead of the
+    /// transient stream rows.
     pub(super) fn maybe_finish_stream_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
         if !self.terminal_resize_reflow_enabled() {
             self.transcript_reflow.clear();
@@ -93,6 +111,11 @@ impl App {
         tui.frame_requester().schedule_frame();
     }
 
+    /// Force stream-finalized output through the resize reflow path.
+    ///
+    /// Proposed plan consolidation uses this stricter path because a completed plan is inserted or
+    /// replaced as one styled source-backed cell. If this reflow is skipped after a stream-time
+    /// resize, the visible scrollback can keep the pre-consolidation wrapping.
     pub(super) fn finish_required_stream_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
         if !self.terminal_resize_reflow_enabled() {
             self.transcript_reflow.clear();
@@ -106,6 +129,11 @@ impl App {
         Ok(())
     }
 
+    /// Record terminal size changes and schedule any resize-sensitive transcript work.
+    ///
+    /// Width changes are the only reason to rebuild scrollback, but height changes still refresh
+    /// the status line. The first observed width initializes resize tracking without scheduling a
+    /// rebuild, because there is no previously emitted width to repair yet.
     pub(super) fn handle_draw_size_change(
         &mut self,
         size: ratatui::layout::Size,
@@ -172,6 +200,12 @@ impl App {
         Ok(())
     }
 
+    /// Run a pending transcript reflow when its debounce deadline has arrived.
+    ///
+    /// Reflow is deferred while an overlay is active because the overlay owns the current draw
+    /// surface. Callers must keep using `HistoryCell` source as the rebuild input; attempting to
+    /// reuse terminal-wrapped output here would preserve exactly the stale wrapping this feature is
+    /// meant to remove.
     pub(super) fn maybe_run_resize_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
         if !self.terminal_resize_reflow_enabled() {
             self.transcript_reflow.clear();
@@ -231,6 +265,11 @@ impl App {
         Ok(())
     }
 
+    /// Return whether current transcript state should be treated as stream-time resize state.
+    ///
+    /// The active stream controllers cover normal streaming. The trailing-cell checks cover the
+    /// narrow window after a controller has stopped but before the app has processed the
+    /// consolidation event that replaces transient stream cells with source-backed cells.
     pub(super) fn should_mark_reflow_as_stream_time(&self) -> bool {
         self.chat_widget.has_active_agent_stream()
             || self.chat_widget.has_active_plan_stream()

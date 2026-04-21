@@ -1,9 +1,14 @@
-//! Source-backed streaming controllers for agent messages and proposed plans.
+//! Streams markdown deltas while retaining source for later transcript reflow.
 //!
-//! Each stream stores raw markdown source and re-renders queued backlog when the
-//! terminal width changes. Finalized streams also hand their source back to the
-//! app so transcript cells can be consolidated into source-backed cells that
-//! reflow correctly on later resizes.
+//! Streaming has two outputs with different lifetimes. The live viewport needs incremental
+//! `HistoryCell`s so the user sees progress, while finalized transcript history needs raw markdown
+//! source so it can be rendered again after a terminal resize. These controllers keep those outputs
+//! tied together: newline-complete source is rendered into queued live cells, and finalization
+//! returns the accumulated source to the app for consolidation.
+//!
+//! Width changes are handled by re-rendering from source and rebuilding only the not-yet-emitted
+//! queue. Already emitted rows stay emitted until the app-level transcript reflow rebuilds the full
+//! scrollback from finalized cells.
 
 use crate::history_cell::HistoryCell;
 use crate::history_cell::{self};
@@ -189,14 +194,23 @@ impl StreamCore {
     }
 }
 
-/// Controller that manages newline-gated agent-message streaming, resize
-/// reflow, header emission, and commit animation.
+/// Controls newline-gated streaming for assistant messages.
+///
+/// The controller emits transient `AgentMessageCell`s for live display and returns raw markdown
+/// source on `finalize` so the app can replace those transient cells with a source-backed
+/// `AgentMarkdownCell`. Callers should use `set_width` on terminal resize; rebuilding the queue
+/// from already emitted cells would duplicate output instead of preserving the stream position.
 pub(crate) struct StreamController {
     core: StreamCore,
     header_emitted: bool,
 }
 
 impl StreamController {
+    /// Create a stream controller that renders markdown relative to the given width and cwd.
+    ///
+    /// `width` is the content width available to markdown rendering, not necessarily the full
+    /// terminal width. Passing a stale width after resize will keep queued live output wrapped for
+    /// the old viewport until app-level reflow repairs the finalized transcript.
     pub(crate) fn new(width: Option<usize>, cwd: &Path) -> Self {
         Self {
             core: StreamCore::new(width, cwd),
@@ -204,10 +218,19 @@ impl StreamController {
         }
     }
 
+    /// Push a raw model delta and return whether it produced queued complete lines.
+    ///
+    /// Deltas are committed only through newline boundaries. A `false` return can still mean source
+    /// was buffered; it only means no newly renderable complete line is ready for live emission.
     pub(crate) fn push(&mut self, delta: &str) -> bool {
         self.core.push_delta(delta)
     }
 
+    /// Finish the stream and return the final transient cell plus accumulated markdown source.
+    ///
+    /// The source is `None` only when the stream never accumulated content. Callers that discard the
+    /// returned source cannot later consolidate the transcript into a width-sensitive finalized
+    /// cell.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
         let remaining = self.core.finalize_remaining();
         if self.core.raw_source.is_empty() {
@@ -262,7 +285,11 @@ impl StreamController {
     }
 }
 
-/// Controller that streams proposed plan markdown into a styled plan block.
+/// Controls newline-gated streaming for proposed plan markdown.
+///
+/// This follows the same source-retention contract as `StreamController`, but wraps emitted lines
+/// in the proposed-plan header, padding, and style. Finalization must return source for
+/// `ProposedPlanCell`; otherwise a resized finalized plan would keep the transient stream shape.
 pub(crate) struct PlanStreamController {
     core: StreamCore,
     header_emitted: bool,
@@ -270,6 +297,10 @@ pub(crate) struct PlanStreamController {
 }
 
 impl PlanStreamController {
+    /// Create a proposed-plan stream controller that renders markdown relative to the given cwd.
+    ///
+    /// The width has the same meaning as in `StreamController`: it is the markdown body width, and
+    /// callers must update it when the terminal width changes.
     pub(crate) fn new(width: Option<usize>, cwd: &Path) -> Self {
         Self {
             core: StreamCore::new(width, cwd),
@@ -278,10 +309,18 @@ impl PlanStreamController {
         }
     }
 
+    /// Push a raw proposed-plan delta and return whether it produced queued complete lines.
+    ///
+    /// Source may be buffered even when this returns `false`; callers should continue ticking only
+    /// when queued lines exist.
     pub(crate) fn push(&mut self, delta: &str) -> bool {
         self.core.push_delta(delta)
     }
 
+    /// Finish the plan stream and return the final transient cell plus accumulated markdown source.
+    ///
+    /// The returned source is consumed by app-level consolidation to create the source-backed
+    /// `ProposedPlanCell` used for later resize reflow.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
         let remaining = self.core.finalize_remaining();
         if self.core.raw_source.is_empty() {
