@@ -265,7 +265,7 @@ impl App {
             self.append_history_cell_lines_for_insert(&mut reflowed_lines, cell.as_ref(), width);
         }
         if !reflowed_lines.is_empty() {
-            tui.insert_history_lines(reflowed_lines);
+            tui.insert_reflowed_history_lines(reflowed_lines);
         }
 
         Ok(())

@@ -32,6 +32,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::disable_raw_mode;
 use ratatui::crossterm::terminal::enable_raw_mode;
 use ratatui::layout::Offset;
+use ratatui::layout::Position;
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::text::Line;
@@ -41,6 +42,7 @@ use tokio_stream::Stream;
 pub use self::frame_requester::FrameRequester;
 use crate::custom_terminal;
 use crate::custom_terminal::Terminal as CustomTerminal;
+use crate::insert_history::InsertHistoryMode;
 use crate::notifications::DesktopNotificationBackend;
 use crate::notifications::detect_backend;
 use crate::tui::event_stream::EventBroker;
@@ -62,6 +64,11 @@ pub(crate) const TARGET_FRAME_INTERVAL: Duration = frame_rate_limiter::MIN_FRAME
 /// A type alias for the terminal type used in this application
 pub type Terminal = CustomTerminal<CrosstermBackend<Stdout>>;
 
+struct PendingHistoryInsert {
+    lines: Vec<Line<'static>>,
+    mode: InsertHistoryMode,
+}
+
 fn should_emit_notification(condition: NotificationCondition, terminal_focused: bool) -> bool {
     match condition {
         NotificationCondition::Unfocused => !terminal_focused,
@@ -79,6 +86,7 @@ mod tests {
     use super::should_emit_notification;
     use crate::custom_terminal::Terminal as CustomTerminal;
     use codex_config::types::NotificationCondition;
+    use pretty_assertions::assert_eq;
     use ratatui::backend::Backend;
     use ratatui::backend::ClearType;
     use ratatui::backend::WindowSize;
@@ -86,6 +94,7 @@ mod tests {
     use ratatui::layout::Position;
     use ratatui::layout::Rect;
     use ratatui::layout::Size;
+    use ratatui::text::Line;
 
     #[derive(Debug)]
     struct RecordingBackend {
@@ -107,6 +116,10 @@ mod tests {
 
         fn set_size(&mut self, width: u16, height: u16) {
             self.size = Size::new(width, height);
+        }
+
+        fn set_cursor_position(&mut self, x: u16, y: u16) {
+            self.cursor_position = Position { x, y };
         }
     }
 
@@ -210,7 +223,9 @@ mod tests {
             /*width*/ 80, /*height*/ 10,
         ))
         .expect("terminal");
-        terminal.set_viewport_area(Rect::new(0, 7, 80, 3));
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 7, /*width*/ 80, /*height*/ 3,
+        ));
         terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 6);
 
         let needs_full_repaint =
@@ -223,6 +238,124 @@ mod tests {
         assert_eq!(
             terminal.backend().clear_positions,
             vec![Position { x: 0, y: 3 }]
+        );
+    }
+
+    #[test]
+    fn height_shrink_ignores_cursor_offset_heuristic_before_resize_event() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 7, /*width*/ 80, /*height*/ 3,
+        ));
+        terminal.last_known_cursor_pos = Position { x: 10, y: 9 };
+        terminal
+            .backend_mut()
+            .set_cursor_position(/*x*/ 10, /*y*/ 1);
+        terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 6);
+
+        assert_eq!(
+            Tui::pending_viewport_area_for_terminal(&mut terminal).expect("pending viewport"),
+            None
+        );
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport(&mut terminal, /*height*/ 3, /*is_zellij*/ false)
+                .expect("update viewport");
+
+        assert!(!needs_full_repaint);
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 3, /*width*/ 80, /*height*/ 3
+            )
+        );
+
+        crate::insert_history::insert_history_lines(&mut terminal, vec![Line::from("history")])
+            .expect("insert history");
+
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 3, /*width*/ 80, /*height*/ 3
+            )
+        );
+    }
+
+    #[test]
+    fn height_shrink_preserves_floating_inline_viewport_when_it_still_fits() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 3,
+        ));
+        terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 6);
+
+        let needs_full_repaint =
+            Tui::update_inline_viewport(&mut terminal, /*height*/ 3, /*is_zellij*/ false)
+                .expect("update viewport");
+
+        assert!(!needs_full_repaint);
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 3
+            )
+        );
+        assert!(terminal.backend().scrolls_up.is_empty());
+        assert!(terminal.backend().clear_positions.is_empty());
+    }
+
+    #[test]
+    fn resize_reflow_reinserts_history_without_moving_viewport() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 2, /*width*/ 80, /*height*/ 3,
+        ));
+        terminal.backend_mut().set_size(/*width*/ 80, /*height*/ 6);
+
+        crate::insert_history::insert_history_lines_with_mode(
+            &mut terminal,
+            vec![Line::from("reflowed history")],
+            crate::insert_history::InsertHistoryMode::StandardPreserveViewport,
+        )
+        .expect("insert history");
+
+        assert_eq!(
+            terminal.viewport_area,
+            Rect::new(
+                /*x*/ 0, /*y*/ 2, /*width*/ 80, /*height*/ 3
+            )
+        );
+    }
+
+    #[test]
+    fn width_only_resize_preserves_cursor_offset_heuristic() {
+        let mut terminal = CustomTerminal::with_options(RecordingBackend::new(
+            /*width*/ 80, /*height*/ 10,
+        ))
+        .expect("terminal");
+        terminal.set_viewport_area(Rect::new(
+            /*x*/ 0, /*y*/ 7, /*width*/ 80, /*height*/ 3,
+        ));
+        terminal.last_known_cursor_pos = Position { x: 10, y: 9 };
+        terminal
+            .backend_mut()
+            .set_cursor_position(/*x*/ 10, /*y*/ 8);
+        terminal.backend_mut().set_size(/*width*/ 60, /*height*/ 10);
+
+        assert_eq!(
+            Tui::pending_viewport_area_for_terminal(&mut terminal).expect("pending viewport"),
+            Some(Rect::new(
+                /*x*/ 0, /*y*/ 6, /*width*/ 80, /*height*/ 3,
+            ))
         );
     }
 
@@ -455,7 +588,7 @@ pub struct Tui {
     draw_tx: broadcast::Sender<()>,
     event_broker: Arc<EventBroker>,
     pub(crate) terminal: Terminal,
-    pending_history_lines: Vec<Line<'static>>,
+    pending_history_inserts: Vec<PendingHistoryInsert>,
     alt_saved_viewport: Option<ratatui::layout::Rect>,
     #[cfg(unix)]
     suspend_context: SuspendContext,
@@ -493,7 +626,7 @@ impl Tui {
             draw_tx,
             event_broker: Arc::new(EventBroker::new()),
             terminal,
-            pending_history_lines: vec![],
+            pending_history_inserts: vec![],
             alt_saved_viewport: None,
             #[cfg(unix)]
             suspend_context: SuspendContext::new(),
@@ -673,13 +806,35 @@ impl Tui {
     }
 
     pub fn insert_history_lines(&mut self, lines: Vec<Line<'static>>) {
-        self.pending_history_lines.extend(lines);
+        self.queue_history_lines(lines, InsertHistoryMode::new(self.is_zellij));
+    }
+
+    pub(crate) fn insert_reflowed_history_lines(&mut self, lines: Vec<Line<'static>>) {
+        self.queue_history_lines(
+            lines,
+            InsertHistoryMode::new_preserving_viewport(self.is_zellij),
+        );
+    }
+
+    fn queue_history_lines(&mut self, lines: Vec<Line<'static>>, mode: InsertHistoryMode) {
+        if lines.is_empty() {
+            return;
+        }
+        if let Some(last) = self.pending_history_inserts.last_mut()
+            && last.mode == mode
+        {
+            last.lines.extend(lines);
+            self.frame_requester().schedule_frame();
+            return;
+        }
+        self.pending_history_inserts
+            .push(PendingHistoryInsert { lines, mode });
         self.frame_requester().schedule_frame();
     }
 
     /// Drop any queued history lines that have not yet been flushed to the terminal.
     pub fn clear_pending_history_lines(&mut self) {
-        self.pending_history_lines.clear();
+        self.pending_history_inserts.clear();
     }
 
     /// Resize the inline viewport to `height` rows, scrolling content above it if
@@ -722,11 +877,7 @@ impl Tui {
             area.y = size.height - area.height;
         }
         if area != terminal.viewport_area {
-            let clear_position = if terminal_height_grew && viewport_was_bottom_aligned {
-                previous_area.as_position()
-            } else {
-                area.as_position()
-            };
+            let clear_position = Position::new(/*x*/ 0, previous_area.y.min(area.y));
             terminal.clear_after_position(clear_position)?;
             terminal.set_viewport_area(area);
         }
@@ -761,20 +912,22 @@ impl Tui {
     /// invalidate the diff buffer for a full repaint.
     fn flush_pending_history_lines(
         terminal: &mut Terminal,
-        pending_history_lines: &mut Vec<Line<'static>>,
-        is_zellij: bool,
+        pending_history_inserts: &mut Vec<PendingHistoryInsert>,
     ) -> Result<bool> {
-        if pending_history_lines.is_empty() {
+        if pending_history_inserts.is_empty() {
             return Ok(false);
         }
 
-        crate::insert_history::insert_history_lines_with_mode(
-            terminal,
-            pending_history_lines.clone(),
-            crate::insert_history::InsertHistoryMode::new(is_zellij),
-        )?;
-        pending_history_lines.clear();
-        Ok(is_zellij)
+        let mut needs_full_repaint = false;
+        for insert in pending_history_inserts.drain(..) {
+            crate::insert_history::insert_history_lines_with_mode(
+                terminal,
+                insert.lines,
+                insert.mode,
+            )?;
+            needs_full_repaint |= insert.mode.uses_zellij();
+        }
+        Ok(needs_full_repaint)
     }
 
     pub fn draw(
@@ -816,11 +969,8 @@ impl Tui {
 
             let mut needs_full_repaint =
                 Self::update_inline_viewport(terminal, height, self.is_zellij)?;
-            needs_full_repaint |= Self::flush_pending_history_lines(
-                terminal,
-                &mut self.pending_history_lines,
-                self.is_zellij,
-            )?;
+            needs_full_repaint |=
+                Self::flush_pending_history_lines(terminal, &mut self.pending_history_inserts)?;
 
             if force_full_repaint {
                 terminal.clear()?;
@@ -852,16 +1002,27 @@ impl Tui {
     }
 
     fn pending_viewport_area(&mut self) -> Result<Option<Rect>> {
-        let terminal = &mut self.terminal;
+        Self::pending_viewport_area_for_terminal(&mut self.terminal)
+    }
+
+    fn pending_viewport_area_for_terminal<B>(
+        terminal: &mut CustomTerminal<B>,
+    ) -> Result<Option<Rect>>
+    where
+        B: Backend + Write,
+    {
         let screen_size = terminal.size()?;
         let last_known_screen_size = terminal.last_known_screen_size;
-        if screen_size != last_known_screen_size
+        let width_changed = screen_size.width != last_known_screen_size.width;
+        let height_changed = screen_size.height != last_known_screen_size.height;
+        if width_changed
+            && !height_changed
             && let Ok(cursor_pos) = terminal.get_cursor_position()
         {
             let last_known_cursor_pos = terminal.last_known_cursor_pos;
-            // If we resized AND the cursor moved, we adjust the viewport area to keep the
-            // cursor in the same position. This is a heuristic that seems to work well
-            // at least in iTerm2.
+            // If a width-only resize moved the cursor, adjust the viewport area to keep the
+            // cursor in the same position. Height changes are handled by `update_inline_viewport`;
+            // applying cursor drift there can detach the inline viewport from the screen bottom.
             if cursor_pos.y != last_known_cursor_pos.y {
                 let offset = Offset {
                     x: 0,
