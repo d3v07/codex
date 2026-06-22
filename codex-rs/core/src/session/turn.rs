@@ -2029,6 +2029,10 @@ async fn try_run_sampling_request(
             }
         };
 
+        if cancellation_token.is_cancelled() {
+            break Err(CodexErr::TurnAborted);
+        }
+
         sess.services
             .session_telemetry
             .record_responses(&handle_responses, &event);

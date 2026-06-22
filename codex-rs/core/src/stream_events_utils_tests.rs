@@ -317,6 +317,56 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
 }
 
 #[tokio::test]
+async fn handle_output_item_done_aborts_cancelled_tool_call() {
+    let (session, turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let turn_context = Arc::new(turn_context);
+    let router = Arc::new(ToolRouter::from_turn_context(
+        &turn_context,
+        crate::tools::router::ToolRouterParams {
+            tool_suggest_candidates: None,
+            mcp_tools: None,
+            deferred_mcp_tools: None,
+            extension_tool_executors: Vec::new(),
+            dynamic_tools: turn_context.dynamic_tools.as_slice(),
+        },
+        &Default::default(),
+    ));
+    let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
+    let tool_runtime = ToolCallRuntime::new(
+        router,
+        Arc::clone(&session),
+        Arc::clone(&turn_context),
+        tracker,
+    );
+    let cancellation_token = CancellationToken::new();
+    cancellation_token.cancel();
+    let mut ctx = HandleOutputCtx {
+        sess: session,
+        turn_context: Arc::clone(&turn_context),
+        turn_store: Arc::new(ExtensionData::new(turn_context.sub_id.clone())),
+        tool_runtime,
+        cancellation_token,
+    };
+    let item = ResponseItem::FunctionCall {
+        id: None,
+        name: "shell_command".to_string(),
+        namespace: None,
+        arguments: serde_json::json!({
+            "command": "printf should-not-run",
+            "timeout_ms": 5_000,
+        })
+        .to_string(),
+        call_id: "cancelled-tool-call".to_string(),
+        internal_chat_message_metadata_passthrough: None,
+    };
+
+    let result = handle_output_item_done(&mut ctx, item, /*previously_active_item*/ None).await;
+
+    assert!(matches!(result, Err(CodexErr::TurnAborted)));
+}
+
+#[tokio::test]
 async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text() {
     let (mut session, turn_context) = make_session_and_context().await;
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();

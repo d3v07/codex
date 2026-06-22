@@ -12,10 +12,13 @@ use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use regex_lite::Regex;
 use serde_json::json;
+use tokio::sync::oneshot;
 
 /// Integration test: spawn a long‑running shell_command tool via a mocked Responses SSE
 /// function call, then interrupt the session and expect TurnAborted.
@@ -65,6 +68,71 @@ async fn interrupt_long_running_tool_emits_turn_aborted() {
 
     // Expect TurnAborted soon after.
     wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnAborted(_))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_before_late_tool_call_prevents_dispatch() {
+    let (late_tool_tx, late_tool_rx) = oneshot::channel();
+    let side_effect_name = "late_after_cancel";
+    let args = json!({
+        "command": format!("printf late > {side_effect_name}"),
+        "timeout_ms": 5_000,
+    })
+    .to_string();
+    let first_chunk = sse(vec![ev_response_created("resp-late")]);
+    let late_chunk = sse(vec![
+        ev_function_call("call-late-after-cancel", "shell_command", &args),
+        ev_completed("resp-late"),
+    ]);
+
+    let (server, _completions) = start_streaming_sse_server(vec![vec![
+        StreamingSseChunk {
+            gate: None,
+            body: first_chunk,
+        },
+        StreamingSseChunk {
+            gate: Some(late_tool_rx),
+            body: late_chunk,
+        },
+    ]])
+    .await;
+
+    let fixture = test_codex()
+        .with_model("gpt-5.4")
+        .build_with_streaming_server(&server)
+        .await
+        .unwrap();
+    let codex = Arc::clone(&fixture.codex);
+    let side_effect_path = fixture.cwd_path().join(side_effect_name);
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "start delayed stream".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    server.wait_for_request_count(1).await;
+    codex.submit(Op::Interrupt).await.unwrap();
+
+    let _ = late_tool_tx.send(());
+    wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnAborted(_))).await;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !side_effect_path.exists(),
+        "late tool call after interrupt should not dispatch"
+    );
+    assert_eq!(server.requests().await.len(), 1);
+
+    server.shutdown().await;
 }
 
 /// After an interrupt we expect the next request to the model to include both
